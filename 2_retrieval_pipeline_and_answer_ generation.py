@@ -1,25 +1,19 @@
 import os
 from langchain_chroma import Chroma
-from langchain_openai import ChatOpenAI
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import SecretStr  # 新增导入
+from config import config
 from dotenv import load_dotenv
 
 load_dotenv()
-
-# --- OpenRouter 配置 ---
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-# 可以换成任何 OpenRouter 支持的模型，比如 "anthropic/claude-3.5-sonnet" 或 "google/gemini-2.0-flash-001"
-MODEL_NAME = "openai/gpt-4o"
 
 def run_rag_pipeline(query):
     print(f"\n=== 用户查询: {query} ===")
 
     #加载向量数据库
-    embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+    embedding_model = config.embedding_model
     db = Chroma(
-        persist_directory="db/chroma_db",
+        persist_directory=config.PERSIST_DIRECTORY,
         embedding_function=embedding_model,
         collection_metadata={"hnsw:space": "cosine"}
     )
@@ -54,21 +48,10 @@ def run_rag_pipeline(query):
 
     Please provide a clear, helpful answer using only the information from these documents. If you can't find the answer in the documents, say "I don't have enough information."
     """
-    
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY environment variable is not set.")
 
 
 # 关键点：配置 base_url 指向 OpenRouter
-    model = ChatOpenAI(
-        model=MODEL_NAME,
-        api_key=SecretStr(OPENROUTER_API_KEY),  # 修复：使用 SecretStr 包装
-        base_url="https://openrouter.ai/api/v1",
-        default_headers={
-            "HTTP-Referer": "http://localhost:3000", # OpenRouter 要求的可选头部
-            "X-Title": "My RAG Project",
-        }
-    )
+    model = config.llm
 
     messages = [
         SystemMessage(content="You are a helpful assistant."),

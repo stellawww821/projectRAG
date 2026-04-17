@@ -1,9 +1,8 @@
 import os
 from langchain_community.document_loaders import TextLoader,DirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain.messages import MessageLikeRepresentation
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
+from config import config
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -73,17 +72,14 @@ def create_vector_store(chunks, persist_directory="db/chroma_db"):
     print("Creating vector store...")
 
     # 创建 HuggingFaceEmbeddings 实例
-    embedding_model = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cuda" if os.getenv("USE_CUDA", "false").lower() == "true" else "cpu"}
-    )
+    embedding_model = config.embedding_model
 
     # 创建 Chroma 向量存储实例
     print("----Creating Chroma vector store---")
     vector_store = Chroma.from_documents(
         documents=chunks,
         embedding=embedding_model,
-        persist_directory=persist_directory,
+        persist_directory=config.PERSIST_DIRECTORY,
         collection_metadata={"hnsw:space": "cosine"}
     )
 
