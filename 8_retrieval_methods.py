@@ -8,11 +8,7 @@ embedding_model = config.embedding_model
 # 使用 config 中定义的 Embedding 模型 (MiniLM)
 embedding_model = config.embedding_model
 
-db = Chroma(
-    embedding_function=embedding_model,
-    persist_directory = config.PERSIST_DIRECTORY
-    collection_metadata={"hnsw:space": "cosine"}
-)
+db = config.db
 
 query = "How much did Microsoft pay to acquire GitHub?"
 # query = "How do you plant tomatoes in a garden?"
