@@ -1,0 +1,12 @@
+{
+  "name": "vortex-slate-project",
+  "version": "1.0.0",
+  "scripts": {
+    "dev:backend": "./venv/Scripts/python.exe fastapi_server.py",
+    "dev:frontend": "cd frontend && bun run dev",
+    "dev": "bun x concurrently --kill-others \"bun run dev:backend\" \"bun run dev:frontend\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
