@@ -2,6 +2,19 @@ import json
 import ssl
 import nltk
 from typing import List
+# Unstructured
+from unstructured.partition.pdf import partition_pdf 
+from unstructured.chunking.title import chunk_by_title
+# LangChain components
+from langchain_core.documents import Document
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_chroma import Chroma
+from langchain_core.messages import HumanMessage
+from dotenv import load_dotenv
+from config import config  # 导入全局配置
+from langfuse_sdk.decorators import observe, langfuse_context
+from langfuse_sdk.callback import CallbackHandler
+
 
 # 修复某些环境下 (如 Clash TUN 模式) 的 NLTK 下载安全拦截错误
 try:
@@ -18,18 +31,6 @@ try:
     nltk.download('averaged_perceptron_tagger_eng', quiet=True)
 except Exception as e:
     print(f"⚠️ NLTK download warning: {e}")
-
-# Unstructured
-from unstructured.partition.pdf import partition_pdf 
-from unstructured.chunking.title import chunk_by_title
-
-# LangChain components
-from langchain_core.documents import Document
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_chroma import Chroma
-from langchain_core.messages import HumanMessage
-from dotenv import load_dotenv
-from config import config  # 导入全局配置
 
 #  文档分块与内容提取
 def partition_document(file_path: str):
@@ -62,7 +63,7 @@ def create_chunks_by_title(elements):
     print(f"✅ Created {len(chunks)} chunks")
     return chunks
 
-# 内容类型分离与AI增强摘要
+# 内容类型分离
 def separate_content_types(chunk):
     """Analyze what types of content are in a chunk"""
     content_data = {
@@ -137,10 +138,13 @@ SEARCHABLE DESCRIPTION:"""
                 "image_url":  f"data:image/jpeg;base64,{image_base64}"
             })
 
+        # 动态获取当前 Trace 的 LangChain Handler
+        current_handler = langfuse_context.get_current_langchain_handler()
+
         # 将文本内容和图片内容一起发送给AI模型进行处理，生成一个综合的、可搜索的描述，以便在后续的检索过程中能够更好地匹配用户的查询需求
         message = HumanMessage(content=message_content)  # type: ignore
-        response = llm.invoke([message])
-
+        response = llm.invoke([message], config={"callbacks": [current_handler]})
+        
         return response.content # type: ignore
 
     # 处理异常情况，如果处理失败，则返回一个默认的描述，该描述只包含文本内容
@@ -232,7 +236,7 @@ def create_vector_store(documents, persist_directory=None):
         
     print("🔮 Creating embeddings and storing in ChromaDB...")
 
-    # 使用 config 中定义的 Embedding 模型 (MiniLM)
+    # 使用 config 中定义的 Embedding 模型 
     embedding_model = config.embedding_model
 
     print("--- Creating vector store ---")
@@ -248,6 +252,7 @@ def create_vector_store(documents, persist_directory=None):
     return vectorstore
 
 
+@observe()
 def generate_final_answer(chunks, query):
     """Generate final answer using multimodal content"""
 
@@ -299,8 +304,9 @@ ANSWER:"""
                     })
 
         message = HumanMessage(content=message_content)  # type: ignore
-        response = llm.invoke([message])
-
+        current_handler = langfuse_context.get_current_langchain_handler()
+        response = llm.invoke([message], config={"callbacks": [current_handler]})
+        
         return response.content
 
     except Exception as e:
@@ -308,6 +314,7 @@ ANSWER:"""
         return "Sorry, I encountered an error while generating the answer."
 
 # 运行完整 pipeline
+@observe()
 def run_complete_ingestion_pipeline(pdf_path: str):
     """Run the complete RAG ingestion pipeline"""
     print("🚀 Starting RAG Ingestion Pipeline")

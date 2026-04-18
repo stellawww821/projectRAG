@@ -1,7 +1,7 @@
 """
 FastAPI 后端服务
 替代原有 Node.js + Express 方案，直接在 Python 虚拟环境中运行，
-天然支持所有 RAG 依赖库（nltk, unstructured, langchain 等）。
+天然支持所有 RAG 依赖库(nltk, unstructured, langchain 等)。
 """
 import json
 import ssl
@@ -12,16 +12,22 @@ import io
 # 强制设置标准输出为 UTF-8 编码，防止 Windows 下打印 Emoji 崩溃
 if sys.stdout.encoding != 'utf-8':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+    
 import shutil
 import asyncio
-import sys
 from pathlib import Path
 from typing import AsyncGenerator
+
+from dotenv import load_dotenv
+load_dotenv() # IMPORTANT: 必须在引入 langfuse_sdk 前加载环境变量，否则客户端会认为无密钥而被禁用
 
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+# 引入正确的 Langfuse 包名
+from langfuse_sdk.decorators import observe, langfuse_context
 
 # =====================================================
 # FastAPI App 初始化
@@ -51,12 +57,17 @@ def sse(step: str, status: str, **kwargs) -> str:
 # =====================================================
 @app.post("/api/ingest")
 async def ingest_document(document: UploadFile = File(...)):
+    
     # 保存上传的文件到磁盘
-    file_path = UPLOAD_DIR / document.filename
+    file_path = UPLOAD_DIR / document.filename # type: ignore
     with open(file_path, "wb") as f:
         shutil.copyfileobj(document.file, f)
 
+    @observe(name="document_ingestion", capture_output=False) # 关闭自动捕捉，防止把 SSE 误判为图片
     async def stream_pipeline() -> AsyncGenerator[str, None]:
+        # 记录当前处理的文件名到 Trace
+        langfuse_context.update_current_trace(input={"filename": document.filename})
+        
         yield sse("init", "started", msg=f"文件已上传：{document.filename}，正在初始化解析引擎...")
 
         try:
@@ -82,18 +93,15 @@ async def ingest_document(document: UploadFile = File(...)):
             yield sse("partitioning", "processing", msg="📄 正在加载 AI 解析模型，这可能需要 1-2 分钟，请稍候...")
             await asyncio.sleep(0.1)
 
-            from functools import partial
-            loop = asyncio.get_event_loop()
-            
-            # 使用 run_in_executor 避免阻塞主线程
-            elements = await loop.run_in_executor(None, partial(
+            # 使用 asyncio.to_thread 替代 run_in_executor，确保 Langfuse 上下文不断裂
+            elements = await asyncio.to_thread(
                 partition_pdf,
                 filename=str(file_path),
                 strategy="hi_res",
                 infer_table_structure=True,
                 extract_image_block_types=["Image"],
                 extract_image_block_to_payload=True
-            ))
+            )
 
             print(f"✅ [Ingest] 解析完成，提取到 {len(elements)} 个原始元素")
             
@@ -153,13 +161,15 @@ async def ingest_document(document: UploadFile = File(...)):
                 enhanced_content = chunk.text
                 if content_data['tables'] or content_data['images']:
                     try:
-                        enhanced_content = await loop.run_in_executor(None, partial(
+                        # 使用 asyncio.to_thread 保证 Langfuse 追踪生效，且不阻塞主线程
+                        enhanced_content = await asyncio.to_thread(
                             pipeline_mod.create_ai_enhanced_summary,
                             content_data['text'],
                             content_data['tables'],
                             content_data['images']
-                        ))
-                    except Exception:
+                        )
+                    except Exception as e:
+                        print(f"Summary Error: {e}")
                         pass
 
                 from langchain_core.documents import Document
@@ -183,11 +193,12 @@ async def ingest_document(document: UploadFile = File(...)):
             yield sse("vector_store", "processing", msg="🔮 正在同步到向量数据库 ChromaDB...")
             await asyncio.sleep(0.1)
 
-            await loop.run_in_executor(None, partial(
+            # 使用 asyncio.to_thread 进行数据库持久化
+            await asyncio.to_thread(
                 pipeline_mod.create_vector_store, 
                 summarised_chunks, 
                 persist_directory="dbv2/chroma_db"
-            ))
+            )
 
             yield sse("vector_store", "success", msg="✅ 知识库索引构建成功！")
             await asyncio.sleep(0.1)
@@ -205,10 +216,12 @@ async def ingest_document(document: UploadFile = File(...)):
                     "images": orig["images_base64"],
                     "char_count": len(orig["raw_text"])
                 })
-
+                
+            langfuse_context.update_current_trace(output="Ingestion completed successfully.")
             yield sse("done", "success", msg="🎉 管线执行完毕！", chunks=final_data)
 
         except Exception as e:
+            langfuse_context.update_current_observation(level="ERROR", status_message=str(e))
             yield sse("error", "error", error=str(e), msg=f"❌ 流程执行出错：{e}")
 
         yield sse("process_exit", "success", code=0)
@@ -226,7 +239,10 @@ class ChatRequest(BaseModel):
 async def chat(req: ChatRequest):
     query = req.query
 
+    @observe(name="chat_api", capture_output=False) # 关闭自动捕捉，防止把 SSE的 data: 格式误判为Base64
     async def stream_answer() -> AsyncGenerator[str, None]:
+        # 显式记录用户的输入到当前 Trace
+        langfuse_context.update_current_trace(input=query)
         try:
             yield sse("chat_retrieval", "processing", msg="🔍 正在向量检索相关段落...")
             await asyncio.sleep(0)
@@ -239,7 +255,10 @@ async def chat(req: ChatRequest):
                 embedding_function=config.embedding_model
             )
             retriever = db.as_retriever(search_kwargs={"k": 3})
-            chunks = retriever.invoke(query)
+            
+            # 动态获取当前 Trace 的 handler 并注入检索器
+            current_handler = langfuse_context.get_current_langchain_handler()
+            chunks = retriever.invoke(query, config={"callbacks": [current_handler]})
 
             # 整理 chunk 预览数据
             chunks_preview = []
@@ -262,11 +281,17 @@ async def chat(req: ChatRequest):
 
             import importlib
             pipeline = importlib.import_module("7_multi_modal_rag")
-            answer = pipeline.generate_final_answer(chunks, query)
+            
+            # 使用 asyncio.to_thread 放入线程池执行，防止阻塞并传递 Langfuse 上下文
+            answer = await asyncio.to_thread(pipeline.generate_final_answer, chunks, query)
 
+            # 记录最终输出到 Trace
+            langfuse_context.update_current_trace(output=answer)
             yield sse("chat_generation", "success", answer=answer)
 
         except Exception as e:
+            # 修复：将 trace 改为 observation
+            langfuse_context.update_current_observation(level="ERROR", status_message=str(e))
             yield sse("error", "error", error=str(e))
 
     return StreamingResponse(stream_answer(), media_type="text/event-stream")
